@@ -75,12 +75,7 @@ async fn place_order<L: LedgerAdapter + Clone>(
     State(state): State<AppState<L>>,
     Json(req): Json<PlaceOrder>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    if Uuid::parse_str(&req.client_order_id).is_err() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "client_order_id must be a UUID".into(),
-        ));
-    }
+    validate_place_order(&req)?;
     let shard_id = state.runtime.route_with_overrides(&req.market_id).await;
     let (claimed, created) = state
         .order_index
@@ -170,6 +165,7 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
     State(state): State<AppState<L>>,
     Json(body): Json<CancelBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validate_cancel_body(&body, &order_id)?;
     let lookup_id = body.client_order_id.as_deref().unwrap_or(order_id.as_str());
     let Some(index_entry) = state
         .order_index
@@ -180,6 +176,9 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
             "command_id": body.command_id,
             "status": "UNKNOWN_ORDER",
             "order_id": order_id,
+            "terminal_state": serde_json::Value::Null,
+            "rejection_reason": serde_json::Value::Null,
+            "events": Vec::<crate::types::Event>::new(),
             "recommendation": "query order history"
         })));
     };
@@ -191,7 +190,8 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
             "order_id": index_entry.order_id,
             "client_order_id": index_entry.client_order_id,
             "terminal_state": index_entry.current_status,
-            "events": []
+            "rejection_reason": serde_json::Value::Null,
+            "events": Vec::<crate::types::Event>::new()
         })));
     }
 
@@ -220,14 +220,17 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
     };
     publish_stream_updates(&state, &cmd, &out).await;
 
-    let mut cancel_status = "CANCEL_REQUESTED";
-    let mut terminal_state: Option<OrderStatus> = None;
-    if out
+    let canceled = out
         .events
         .iter()
-        .any(|evt| matches!(evt, crate::types::Event::OrderCanceled { .. }))
-    {
-        let _ = state
+        .any(|evt| matches!(evt, crate::types::Event::OrderCanceled { .. }));
+    let rejection_reason: Option<String> = out.events.iter().find_map(|evt| match evt {
+        crate::types::Event::OrderRejected { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+
+    let (cancel_status, terminal_state) = if canceled {
+        let entry = state
             .order_index
             .apply_events(
                 &body.user_id,
@@ -238,15 +241,34 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
                 index_entry.shard_id,
                 &out.events,
             )
-            .await;
-    } else if is_not_found_rejection(&out) {
-        cancel_status = "ALREADY_TERMINAL";
-        terminal_state = if index_entry.current_status.is_terminal() {
-            Some(index_entry.current_status)
+            .await
+            .map_err(internal_error)?;
+        ("CANCEL_REQUESTED", Some(entry.current_status))
+    } else if let Some(reason) = rejection_reason.as_deref() {
+        // The matcher rejected the cancel. Persist a terminal status so future
+        // retries short-circuit and the index stays consistent with the matcher.
+        let (new_status, status_label) = if is_not_found_reason(reason) {
+            (OrderStatus::Canceled, "ALREADY_TERMINAL")
         } else {
-            None
+            (OrderStatus::Rejected, "REJECTED")
         };
-    }
+        let entry = state
+            .order_index
+            .upsert(
+                &body.user_id,
+                &index_entry.order_id,
+                &index_entry.client_order_id,
+                &index_entry.market_id,
+                &index_entry.outcome_id,
+                index_entry.shard_id,
+                new_status,
+            )
+            .await
+            .map_err(internal_error)?;
+        (status_label, Some(entry.current_status))
+    } else {
+        ("CANCEL_REQUESTED", None)
+    };
 
     Ok(Json(serde_json::json!({
         "command_id": body.command_id,
@@ -254,6 +276,7 @@ async fn cancel_order<L: LedgerAdapter + Clone>(
         "order_id": index_entry.order_id,
         "client_order_id": index_entry.client_order_id,
         "terminal_state": terminal_state,
+        "rejection_reason": rejection_reason,
         "events": out.events
     })))
 }
@@ -484,6 +507,54 @@ fn bad_request(err: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, err.to_string())
 }
 
+fn bad_request_msg(msg: impl Into<String>) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn validate_place_order(req: &PlaceOrder) -> Result<(), (StatusCode, String)> {
+    if req.command_id.trim().is_empty() {
+        return Err(bad_request_msg("command_id is required"));
+    }
+    if req.market_id.trim().is_empty() {
+        return Err(bad_request_msg("market_id is required"));
+    }
+    if req.outcome_id.trim().is_empty() {
+        return Err(bad_request_msg("outcome_id is required"));
+    }
+    if req.user_id.trim().is_empty() {
+        return Err(bad_request_msg("user_id is required"));
+    }
+    if req.order_id.trim().is_empty() {
+        return Err(bad_request_msg("order_id is required"));
+    }
+    if req.client_order_id.trim().is_empty() {
+        return Err(bad_request_msg("client_order_id is required"));
+    }
+    if Uuid::parse_str(&req.client_order_id).is_err() {
+        return Err(bad_request_msg("client_order_id must be a UUID"));
+    }
+    if req.qty <= 0 {
+        return Err(bad_request_msg("qty must be positive"));
+    }
+    if req.limit_price < 0 {
+        return Err(bad_request_msg("limit_price must be non-negative"));
+    }
+    Ok(())
+}
+
+fn validate_cancel_body(body: &CancelBody, order_id: &str) -> Result<(), (StatusCode, String)> {
+    if body.command_id.trim().is_empty() {
+        return Err(bad_request_msg("command_id is required"));
+    }
+    if body.user_id.trim().is_empty() {
+        return Err(bad_request_msg("user_id is required"));
+    }
+    if order_id.trim().is_empty() {
+        return Err(bad_request_msg("order_id is required"));
+    }
+    Ok(())
+}
+
 fn require_admin_actor<L: LedgerAdapter + Clone>(
     state: &AppState<L>,
     headers: &HeaderMap,
@@ -574,12 +645,6 @@ async fn run_ws_connection(
     stream_hub.disconnect(connection_id).await;
 }
 
-fn is_not_found_rejection(out: &CommandResult) -> bool {
-    out.events.iter().any(|evt| {
-        matches!(
-            evt,
-            crate::types::Event::OrderRejected { reason, .. }
-            if reason == "order not found or not owned by user"
-        )
-    })
+fn is_not_found_reason(reason: &str) -> bool {
+    reason == "order not found or not owned by user"
 }
