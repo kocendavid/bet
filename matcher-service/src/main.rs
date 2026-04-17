@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         runtime: std::sync::Arc::new(runtime),
         order_index: std::sync::Arc::new(order_index),
         admin: std::sync::Arc::new(admin),
-        admin_authorizer: AdminAuthorizer::from_env(),
+        admin_authorizer: AdminAuthorizer::from_env().context("initialize admin authorizer")?,
         stream_hub: std::sync::Arc::new(StreamHub::new()),
         authorizer: std::sync::Arc::new(StaticTokenAuthorizer::from_env())
             as std::sync::Arc<dyn WsAuthorizer>,

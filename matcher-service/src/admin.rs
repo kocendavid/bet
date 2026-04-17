@@ -117,16 +117,28 @@ pub struct AdminAuthorizer {
 }
 
 impl AdminAuthorizer {
-    pub fn from_env() -> Self {
+    /// Build an `AdminAuthorizer` from environment variables.
+    ///
+    /// Accepts either `ADMIN_API_TOKENS` (comma-separated `token:role` entries)
+    /// or the single-token `ADMIN_API_TOKEN` (assumed role `admin`). If neither
+    /// is set, or the parsed configuration is empty, startup must fail — there
+    /// is no longer a hardcoded default admin token fallback.
+    pub fn from_env() -> anyhow::Result<Self> {
         let raw = std::env::var("ADMIN_API_TOKENS")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| {
                 std::env::var("ADMIN_API_TOKEN")
                     .ok()
-                    .map(|token| format!("{}:admin", token.trim()))
+                    .map(|token| token.trim().to_string())
+                    .filter(|token| !token.is_empty())
+                    .map(|token| format!("{token}:admin"))
             })
-            .unwrap_or_else(|| "admin-token:admin".to_string());
+            .ok_or_else(|| {
+                anyhow!(
+                    "ADMIN_API_TOKENS (or ADMIN_API_TOKEN) must be set; refusing to start with a default admin token"
+                )
+            })?;
 
         let mut token_roles = HashMap::new();
         for entry in raw.split(',') {
@@ -143,9 +155,26 @@ impl AdminAuthorizer {
         }
 
         if token_roles.is_empty() {
-            token_roles.insert("admin-token".to_string(), "admin".to_string());
+            bail!(
+                "ADMIN_API_TOKENS parsed to zero entries; expected comma-separated `token:role` pairs"
+            );
         }
 
+        Ok(Self {
+            token_roles: Arc::new(token_roles),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_token_roles<I, S>(tokens: I) -> Self
+    where
+        I: IntoIterator<Item = (S, S)>,
+        S: Into<String>,
+    {
+        let token_roles: HashMap<String, String> = tokens
+            .into_iter()
+            .map(|(token, role)| (token.into(), role.into()))
+            .collect();
         Self {
             token_roles: Arc::new(token_roles),
         }

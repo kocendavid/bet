@@ -3,13 +3,16 @@ services:
     image: postgres:16
     container_name: ledger-postgres
     environment:
-      POSTGRES_USER: ledger
-      POSTGRES_PASSWORD: ledger
-      POSTGRES_DB: ledger
+      # Credentials are sourced from the environment (or a local .env file).
+      # Defaults remain for quick local bring-up only; override them in any
+      # non-local environment. Do NOT commit real credentials here.
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ledger}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger}
     ports:
       - "5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ledger} -d ${POSTGRES_DB:-ledger}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -22,7 +25,7 @@ services:
       dockerfile: ledger-service/Dockerfile
     container_name: ledger-service
     environment:
-      DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
+      DATABASE_URL: postgres://${POSTGRES_USER:-ledger}:${POSTGRES_PASSWORD:-ledger}@postgres:5432/${POSTGRES_DB:-ledger}
       LEDGER_LISTEN_ADDR: 0.0.0.0:50051
       RUST_LOG: info
     depends_on:

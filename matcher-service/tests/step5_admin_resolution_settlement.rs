@@ -76,7 +76,7 @@ impl LedgerAdapter for MockLedger {
 async fn test_app(
     clock: Arc<AtomicI64>,
 ) -> (axum::Router, Arc<Mutex<Vec<(String, String, String)>>>) {
-    std::env::set_var("ADMIN_API_TOKENS", "admin-token:admin");
+    std::env::set_var("ADMIN_API_TOKENS", "test-admin-token:admin");
     let data_path = tempdir().unwrap().keep();
     let ledger = MockLedger::default();
     let settle_calls = ledger.settle_calls.clone();
@@ -101,7 +101,7 @@ async fn test_app(
             .unwrap(),
         ),
         admin: Arc::new(admin),
-        admin_authorizer: AdminAuthorizer::from_env(),
+        admin_authorizer: AdminAuthorizer::from_env().expect("admin tokens required for tests"),
         stream_hub: Arc::new(StreamHub::new()),
         authorizer: Arc::new(StaticTokenAuthorizer::from_env()) as Arc<dyn WsAuthorizer>,
         ws_queue_capacity: 8,
@@ -115,7 +115,7 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .oneshot(
             Request::post(path)
                 .header("content-type", "application/json")
-                .header("x-admin-token", "admin-token")
+                .header("x-admin-token", "test-admin-token")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
