@@ -329,8 +329,10 @@ struct MigrateBody {
 
 async fn migrate_market<L: LedgerAdapter + Clone>(
     State(state): State<AppState<L>>,
+    headers: HeaderMap,
     Json(body): Json<MigrateBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _actor = require_admin_actor(&state, &headers)?;
     state
         .runtime
         .migrate_market(body.market_id, body.outcome_id, body.target_shard)
